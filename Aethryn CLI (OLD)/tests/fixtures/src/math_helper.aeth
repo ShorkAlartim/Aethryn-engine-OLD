@@ -1,0 +1,12 @@
+-- Тестовый модуль: удваивает число.
+local helper = {}
+
+function helper.double(value)
+  return value * 2
+end
+
+function helper.name()
+  return "math_helper"
+end
+
+return helper

@@ -1,0 +1,174 @@
+-- AETHRYN: интерфейс «гулянки».
+--
+-- Статус-бар (здоровье, броня, патроны, ключи), миникарта, прицел,
+-- оружие в руках и сообщения.
+--
+-- Миникарта строится один раз при старте: по одной строке на строку карты.
+-- Затем каждый кадр берётся только кусок строки — это намного быстрее,
+-- чем пересобирать миникарту посимвольно.
+
+local map = require("game.map")
+local art = require("game.art")
+
+local M = {}
+
+M.MINIMAP_WIDTH = 21
+M.MINIMAP_HEIGHT = 11
+
+-- Запас пустых символов слева и справа у каждой строки миникарты.
+-- Нужен, чтобы окно миникарты не «уезжало» за края карты:
+-- в Lua string.sub с отрицательным индексом считает от конца строки.
+local PAD = 20
+
+-- Готовые строки миникарты (по одной на строку карты).
+local mini_rows = {}
+
+--- Символ миникарты для клетки карты.
+local function mini_char(ch)
+  if ch == "#" then return "#" end
+  if ch == "D" or ch == "B" or ch == "R" or ch == "Y" then return "▒" end
+  if ch == "." or ch == "@" then return "·" end
+  return " "
+end
+
+--- Пересобрать строки миникарты (один раз при старте уровня).
+function M.build_minimap()
+  mini_rows = {}
+  for row = 1, map.HEIGHT do
+    local chars = {}
+    for col = 1, map.WIDTH do
+      chars[col] = mini_char(map.cell_char(col, row))
+    end
+    mini_rows[row] = string.rep(" ", PAD) .. table.concat(chars) .. string.rep(" ", PAD)
+  end
+end
+
+--- Миникарта: стены, враги, предметы и стрелка игрока.
+function M.draw_minimap(player, actors)
+  local width = aeth.window.width
+  local x0 = width - M.MINIMAP_WIDTH - 1
+  local y0 = 1
+  local center_col, center_row = map.world_to_cell(player.x, player.z)
+  local half_w = math.floor(M.MINIMAP_WIDTH / 2)
+  local half_h = math.floor(M.MINIMAP_HEIGHT / 2)
+  local from_col = center_col - half_w
+
+  -- стены: готовые строки карты
+  for row = center_row - half_h, center_row + half_h do
+    local line = mini_rows[row]
+    if line then
+      local y = y0 + row - center_row + half_h
+      local start = from_col + PAD
+      aeth.draw.screen_text(
+        x0, y,
+        string.sub(line, start, start + M.MINIMAP_WIDTH - 1),
+        "#454561"
+      )
+    end
+  end
+
+  -- предметы (координаты клетки известны заранее)
+  for _, item in ipairs(actors.items) do
+    if item.kind ~= "exit" and item.col then
+      local sx = x0 + item.col - center_col + half_w
+      local sy = y0 + item.row - center_row + half_h
+      if sx >= x0 and sx < x0 + M.MINIMAP_WIDTH and sy >= y0 and sy < y0 + M.MINIMAP_HEIGHT then
+        aeth.draw.screen_text(sx, sy, "+", "#ffd166")
+      end
+    end
+  end
+
+  -- враги: отмечаем только тех, кто рядом
+  for _, enemy in ipairs(actors.enemies) do
+    if enemy.state ~= "dead" then
+      local dx = enemy.x - player.x
+      local dz = enemy.z - player.z
+      if dx * dx + dz * dz < 160 then
+        local col, row = map.world_to_cell(enemy.x, enemy.z)
+        local sx = x0 + col - center_col + half_w
+        local sy = y0 + row - center_row + half_h
+        if sx >= x0 and sx < x0 + M.MINIMAP_WIDTH and sy >= y0 and sy < y0 + M.MINIMAP_HEIGHT then
+          aeth.draw.screen_text(sx, sy, "o", "#ff5f5f")
+        end
+      end
+    end
+  end
+
+  -- игрок: стрелка по направлению взгляда
+  local forward_x = -math.sin(player.yaw)
+  local forward_z = math.cos(player.yaw)
+  local angle = math.atan2(forward_x, forward_z)
+  local index = math.floor(angle / (math.pi / 2) + 0.5) % 4
+  local arrows = { "v", ">", "^", "<" }
+  aeth.draw.screen_text(
+    x0 + half_w,
+    y0 + half_h,
+    arrows[index + 1],
+    "#5fff87"
+  )
+end
+
+--- Статус-бар внизу экрана.
+function M.draw_status(player, actors)
+  local y = aeth.window.height - 1
+  local weapon = player.weapon == "pistol" and "ПИСТОЛЕТ" or "ДРОБОВИК"
+  local keys = ""
+  if player.keys.blue then keys = keys .. "С" end
+  if player.keys.red then keys = keys .. "К" end
+  if player.keys.yellow then keys = keys .. "Ж" end
+  if keys == "" then keys = "—" end
+
+  local line = string.format(
+    " HP %3d  БРОНЯ %3d  %s %d/%d  КЛЮЧИ:%s  ВРАГОВ:%d ",
+    player.health,
+    player.armor,
+    weapon,
+    player.ammo[player.weapon],
+    player.reserve[player.weapon],
+    keys,
+    actors.alive_count()
+  )
+  aeth.draw.screen_text(1, y, line, "#8899aa")
+end
+
+--- Прицел в центре экрана.
+function M.draw_crosshair()
+  local width = aeth.window.width
+  local height = aeth.window.height
+  aeth.draw.screen_text(math.floor(width / 2), math.floor(height / 2), "+", "#d7d7e8")
+end
+
+--- Оружие в руках (спрайт внизу экрана).
+function M.draw_weapon(player)
+  local width = aeth.window.width
+  local height = aeth.window.height
+  local sprite = player.weapon == "shotgun" and art.shotgun or art.pistol
+  local recoil = player.recoil
+  local x = 13 + recoil * 1.5
+  local y = height - 8 + recoil * 2.5
+  aeth.draw.screen_sprite(sprite, x, y, { depth = -math.huge })
+end
+
+--- Сообщение и подсказка по управлению.
+function M.draw_message(player)
+  if player.message_time > 0 and player.message ~= "" then
+    aeth.draw.screen_text(2, 1, player.message, "#ffd166")
+  end
+  aeth.draw.screen_text(
+    2,
+    aeth.window.height - 2,
+    "WASD — движение · ←/→ или Q/E — обзор · ↑/↓ — наклон · пробел — огонь · 1/2 — оружие",
+    "#5f6b80"
+  )
+end
+
+--- Полный интерфейс.
+function M.draw(player, actors)
+  M.draw_minimap(player, actors)
+  M.draw_crosshair()
+  M.draw_weapon(player)
+  M.draw_message(player)
+  M.draw_status(player, actors)
+end
+
+return M

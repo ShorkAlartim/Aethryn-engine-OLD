@@ -1,0 +1,287 @@
+-- AETHRYN: игрок.
+--
+-- Движение (WASD), обзор (стрелки или Q/E), оружие, здоровье, броня, ключи, подбор предметов.
+
+local map = require("game.map")
+local actors = require("game.actors")
+
+local M = {}
+
+local TURN_SPEED = 2.8         -- радиан в секунду (стрелки и Q/E)
+local PITCH_SPEED = 1.6        -- радиан в секунду (вверх/вниз)
+local PITCH_LIMIT = 0.7        -- максимальный наклон взгляда
+local PISTOL_CLIP = 20
+local SHOTGUN_CLIP = 8
+
+M.state = nil
+
+--- Сброс состояния (начало игры или перезапуск).
+-- Игрок — это сущность сцены: её позицией можно управлять и из скрипта,
+-- и из отладчика (автотестов).
+function M.reset()
+  -- стартовая точка — клетка '@' на карте
+  local start_col, start_row = 1, 1
+  for row = 1, map.HEIGHT do
+    for col = 1, map.WIDTH do
+      if map.cell_char(col, row) == "@" then
+        start_col = col
+        start_row = row
+      end
+    end
+  end
+  local x, z = map.cell_center(start_col, start_row)
+
+  local entity = aeth.entity.create{
+    name = "player",
+    x = x,
+    y = 0,
+    z = z,
+    -- нулевые размеры: игрок не мешает рейкасту выстрелов
+    width = 0,
+    height = 0,
+    depth = 0,
+    tags = { "player" },
+  }
+
+  entity.health = 100
+  entity.armor = 0
+  entity.weapon = "pistol"
+  entity.ammo = { pistol = PISTOL_CLIP, shotgun = 0 }
+  entity.reserve = { pistol = 40, shotgun = 0 }
+  entity.has_shotgun = false
+  entity.keys = { blue = false, red = false, yellow = false }
+  entity.radius = 0.4
+  entity.eye = 1.6
+  entity.speed = 3.4
+  entity.fire_cooldown = 0
+  entity.recoil = 0
+  entity.hurt_flash = 0
+  entity.message = ""
+  entity.message_time = 0
+  entity.hint_timer = 0
+  entity.yaw = 0
+  entity.pitch = 0
+
+  M.state = entity
+  M.attach_callbacks()
+  M.set_message("Найдите выход и уничтожьте всех врагов!")
+end
+
+--- Сообщение в HUD.
+function M.set_message(text, duration)
+  M.state.message = text
+  M.state.message_time = duration or 3
+end
+
+--- Урон: броня забирает треть.
+function M.hurt(amount)
+  local s = M.state
+  if s.health <= 0 then return false end
+  local armor_part = math.min(s.armor, math.ceil(amount / 3))
+  s.armor = s.armor - armor_part
+  s.health = s.health - (amount - armor_part)
+  s.hurt_flash = 0.35
+  if s.health <= 0 then
+    s.health = 0
+    return true
+  end
+  return false
+end
+
+--- Перезарядка текущего оружия.
+function M.reload()
+  local s = M.state
+  local clip = s.weapon == "pistol" and PISTOL_CLIP or SHOTGUN_CLIP
+  local need = clip - s.ammo[s.weapon]
+  if need <= 0 then return end
+  local take = math.min(need, s.reserve[s.weapon])
+  s.ammo[s.weapon] = s.ammo[s.weapon] + take
+  s.reserve[s.weapon] = s.reserve[s.weapon] - take
+end
+
+--- Выбор оружия.
+function M.switch_weapon(name)
+  local s = M.state
+  if name == "shotgun" and not s.has_shotgun then
+    M.set_message("Дробовик ещё не найден")
+    return
+  end
+  if s.weapon == name then return end
+  s.weapon = name
+  M.reload()
+end
+
+--- Подбор предмета. Возвращает true, если предмет взят.
+function M.pickup(item)
+  local s = M.state
+  if item.kind == "health" then
+    if s.health >= 100 then return false end
+    s.health = math.min(100, s.health + item.value)
+    M.set_message("Аптечка: +" .. item.value .. " здоровья")
+  elseif item.kind == "armor" then
+    if s.armor >= 100 then return false end
+    s.armor = math.min(100, s.armor + item.value)
+    M.set_message("Броня: +" .. item.value)
+  elseif item.kind == "shells" then
+    s.reserve.shotgun = s.reserve.shotgun + item.value
+    M.set_message("Патроны дробовика: +" .. item.value)
+  elseif item.kind == "clip" then
+    s.reserve.pistol = s.reserve.pistol + item.value
+    M.set_message("Патроны пистолета: +" .. item.value)
+  elseif item.kind == "shotgun" then
+    s.has_shotgun = true
+    s.weapon = "shotgun"
+    s.reserve.shotgun = s.reserve.shotgun + SHOTGUN_CLIP
+    M.set_message("Вы подобрали дробовик! (2 — переключить)")
+  elseif item.kind == "key" then
+    s.keys[item.key] = true
+    M.set_message("Найден " .. map.KEY_NAMES[item.key] .. " ключ")
+  else
+    return false
+  end
+  aeth.audio.tone(660, 60)
+  return true
+end
+
+--- Один выстрел (луч): ищет ближайшую цель среди врагов и стен.
+local function fire_ray(damage, spread, range)
+  local s = M.state
+  local angle = s.yaw + spread
+  local dx = -math.sin(angle)
+  local dz = math.cos(angle)
+  local ex = s.x + dx * range
+  local ez = s.z + dz * range
+
+  -- стена перекрывает выстрел
+  local wall_dist = map.raycast(s.x, s.z, dx, dz, range)
+
+  -- рейкаст по сущностям сцены (движковый aeth.physics.raycast3d)
+  local hit = aeth.physics.raycast3d(s.x, s.eye, s.z, ex, s.eye, ez)
+  local target = nil
+  if hit and hit.distance < wall_dist then
+    target = actors.enemy_by_entity(hit.entity)
+  end
+
+  if target then
+    if actors.damage_enemy(target, damage) then
+      M.set_message(target.name .. " уничтожен")
+      aeth.audio.tone(180, 90)
+    else
+      aeth.audio.tone(320, 40)
+    end
+  else
+    aeth.audio.tone(140, 30)
+  end
+end
+
+--- Попытка выстрелить.
+function M.try_fire()
+  local s = M.state
+  if s.fire_cooldown > 0 then return end
+  if s.weapon == "pistol" then
+    if s.ammo.pistol <= 0 then
+      M.reload()
+      if s.ammo.pistol <= 0 then
+        M.set_message("Нет патронов для пистолета!")
+        return
+      end
+    end
+    s.ammo.pistol = s.ammo.pistol - 1
+    s.fire_cooldown = 0.3
+    s.recoil = 1
+    fire_ray(17, 0, 14)
+    aeth.audio.tone(520, 45)
+  elseif s.weapon == "shotgun" then
+    if s.ammo.shotgun <= 0 then
+      M.reload()
+      if s.ammo.shotgun <= 0 then
+        M.set_message("Нет патронов для дробовика!")
+        return
+      end
+    end
+    s.ammo.shotgun = s.ammo.shotgun - 1
+    s.fire_cooldown = 0.8
+    s.recoil = 1.6
+    for shot = 1, 7 do
+      local spread = (shot - 4) * 0.06
+      fire_ray(11, spread, 8)
+    end
+    aeth.audio.tone(180, 90)
+  end
+end
+
+--- Обновление игрока.
+function M.update(dt)
+  local s = M.state
+  s.fire_cooldown = math.max(0, s.fire_cooldown - dt)
+  s.recoil = math.max(0, s.recoil - dt * 5)
+  s.hurt_flash = math.max(0, s.hurt_flash - dt)
+  s.message_time = math.max(0, s.message_time - dt)
+  s.hint_timer = math.max(0, s.hint_timer - dt)
+
+  -- обзор: поворот (← → или Q E) и наклон (↑ ↓).
+  -- Каждый ключ проверяется отдельно, поэтому можно жать несколько сразу.
+  local turn = 0
+  if aeth.input.down("turn_left") or aeth.input.down("q") then turn = turn + 1 end
+  if aeth.input.down("turn_right") or aeth.input.down("e") then turn = turn - 1 end
+  s.yaw = s.yaw + turn * TURN_SPEED * dt
+
+  local tilt = 0
+  if aeth.input.down("look_up") then tilt = tilt + 1 end
+  if aeth.input.down("look_down") then tilt = tilt - 1 end
+  if tilt ~= 0 then
+    s.pitch = math.max(-PITCH_LIMIT, math.min(PITCH_LIMIT, s.pitch + tilt * PITCH_SPEED * dt))
+  end
+
+  -- движение
+  local forward = 0
+  if aeth.input.down("forward") then forward = forward + 1 end
+  if aeth.input.down("backward") then forward = forward - 1 end
+  local strafe = 0
+  if aeth.input.down("strafe_right") then strafe = strafe + 1 end
+  if aeth.input.down("strafe_left") then strafe = strafe - 1 end
+
+  local speed = s.speed
+  if aeth.input.down("shift") then speed = speed * 1.55 end
+
+  local forward_x = -math.sin(s.yaw)
+  local forward_z = math.cos(s.yaw)
+  local right_x = math.cos(s.yaw)
+  local right_z = math.sin(s.yaw)
+  local move_x = (forward_x * forward + right_x * strafe) * speed * dt
+  local move_z = (forward_z * forward + right_z * strafe) * speed * dt
+  map.move_actor(s, move_x, move_z, s.radius)
+
+  -- двери: подходим вплотную и нажимаем «руку» (автоматически)
+  local ahead_x = s.x + forward_x * (s.radius + 0.35)
+  local ahead_z = s.z + forward_z * (s.radius + 0.35)
+  local col, row = map.world_to_cell(ahead_x, ahead_z)
+  local door = map.door_at(col, row)
+  if door and door.progress < 0.85 and s.hint_timer <= 0 then
+    local opened, message = map.try_open(col, row, s.keys)
+    if opened then
+      M.set_message(message)
+      aeth.audio.tone(150, 120)
+      s.hint_timer = 0.5
+    else
+      M.set_message(message)
+      s.hint_timer = 2
+    end
+  end
+
+  -- оружие
+  if aeth.input.pressed("1") then M.switch_weapon("pistol") end
+  if aeth.input.pressed("2") then M.switch_weapon("shotgun") end
+  if aeth.input.pressed("r") then
+    M.reload()
+    M.set_message("Перезарядка")
+  end
+end
+
+-- Игровой мир обращается к игроку через эти функции (см. actors.update).
+function M.attach_callbacks()
+  M.state.hurt = M.hurt
+  M.state.pickup = M.pickup
+end
+
+return M

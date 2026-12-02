@@ -1,0 +1,158 @@
+-- AETHRYN: Pong
+-- Классический понг на ASCII-решётке.
+-- Управление: W/S или ↑/↓ — левая ракетка, Esc — выход.
+
+local FIELD_LEFT = -28
+local FIELD_RIGHT = 28
+local FIELD_TOP = -10
+local FIELD_BOTTOM = 10
+
+local BALL_SPEED = 13
+local MAX_BALL_VY = 9
+local SERVE_DELAY = 0.8
+
+local paddle_left
+local paddle_right
+local ball
+local score_left = 0
+local score_right = 0
+local serve_timer = 0
+local serve_vx = 0
+local serve_vy = 0
+
+local function clamp(value, minimum, maximum)
+  return math.max(minimum, math.min(maximum, value))
+end
+
+-- Готовит подачу: мяч замирает в центре на SERVE_DELAY секунд.
+local function reset_ball(direction)
+  ball.x = 0
+  ball.y = 0
+  ball.vx = 0
+  ball.vy = 0
+  serve_vx = BALL_SPEED * direction
+  serve_vy = 4
+  serve_timer = SERVE_DELAY
+end
+
+function init()
+  paddle_left = aeth.entity.create{
+    name = "paddle_left",
+    x = FIELD_LEFT,
+    y = -3,
+    width = 2,
+    height = 6,
+    color = "#5fd7ff",
+  }
+  paddle_right = aeth.entity.create{
+    name = "paddle_right",
+    x = FIELD_RIGHT - 2,
+    y = -3,
+    width = 2,
+    height = 6,
+    color = "#ff87ff",
+  }
+  ball = aeth.entity.create{
+    name = "ball",
+    x = 0,
+    y = 0,
+    width = 1,
+    height = 1,
+    color = "#ffd166",
+  }
+  reset_ball(1)
+  aeth.camera.set(aeth.camera.create{ mode = "2d", x = 0, y = 0, zoom = 1 })
+  aeth.log.info("Pong: W/S — левая ракетка")
+end
+
+function update(dt)
+  -- левая ракетка
+  paddle_left.y = clamp(
+    paddle_left.y + aeth.input.axis("vertical") * 18 * dt,
+    FIELD_TOP,
+    FIELD_BOTTOM - paddle_left.height
+  )
+
+  -- соперник: следует за мячом, но с ограниченной скоростью
+  -- (иначе он отбивает всё и играть неинтересно)
+  local target = ball.y - paddle_right.height / 2
+  local difference = target - paddle_right.y
+  local ai_step = difference * math.min(1, dt * 4)
+  local max_step = 11 * dt
+  if ai_step > max_step then ai_step = max_step end
+  if ai_step < -max_step then ai_step = -max_step end
+  paddle_right.y = clamp(
+    paddle_right.y + ai_step,
+    FIELD_TOP,
+    FIELD_BOTTOM - paddle_right.height
+  )
+
+  -- пауза перед подачей: мяч стоит на месте
+  if serve_timer > 0 then
+    serve_timer = serve_timer - dt
+    if serve_timer <= 0 then
+      ball.vx = serve_vx
+      ball.vy = serve_vy
+    end
+    return
+  end
+
+  -- отскок от ракеток
+  if aeth.physics.overlap(ball, paddle_left) and ball.vx < 0 then
+    ball.vx = -ball.vx
+    ball.vy = clamp(
+      ball.vy + (ball.y - (paddle_left.y + paddle_left.height / 2)) * 4,
+      -MAX_BALL_VY,
+      MAX_BALL_VY
+    )
+    aeth.audio.tone(520, 40)
+  end
+  if aeth.physics.overlap(ball, paddle_right) and ball.vx > 0 then
+    ball.vx = -ball.vx
+    ball.vy = clamp(
+      ball.vy + (ball.y - (paddle_right.y + paddle_right.height / 2)) * 4,
+      -MAX_BALL_VY,
+      MAX_BALL_VY
+    )
+    aeth.audio.tone(520, 40)
+  end
+
+  -- верхние и нижние границы
+  if ball.y <= FIELD_TOP then
+    ball.y = FIELD_TOP
+    ball.vy = math.abs(ball.vy)
+    aeth.audio.tone(320, 30)
+  end
+  if ball.y >= FIELD_BOTTOM - ball.height then
+    ball.y = FIELD_BOTTOM - ball.height
+    ball.vy = -math.abs(ball.vy)
+    aeth.audio.tone(320, 30)
+  end
+
+  -- гол
+  if ball.x < FIELD_LEFT - 2 then
+    score_right = score_right + 1
+    reset_ball(1)
+    aeth.audio.tone(180, 120)
+  elseif ball.x > FIELD_RIGHT + 2 then
+    score_left = score_left + 1
+    reset_ball(-1)
+    aeth.audio.tone(180, 120)
+  end
+end
+
+function draw()
+  -- поле
+  aeth.draw.rect(FIELD_LEFT, FIELD_TOP, FIELD_RIGHT - FIELD_LEFT, FIELD_BOTTOM - FIELD_TOP, "#202338", "·")
+  aeth.draw.line(0, FIELD_TOP, 0, FIELD_BOTTOM, "#3a3f5c", "│")
+
+  -- ракетки и мяч
+  aeth.draw.rect(paddle_left.x, paddle_left.y, paddle_left.width, paddle_left.height, paddle_left.color, "█")
+  aeth.draw.rect(paddle_right.x, paddle_right.y, paddle_right.width, paddle_right.height, paddle_right.color, "█")
+  aeth.draw.rect(ball.x, ball.y, ball.width, ball.height, ball.color, "●")
+
+  -- счёт
+  aeth.draw.screen_text(4, 1, tostring(score_left), "#5fd7ff")
+  aeth.draw.screen_text(aeth.window.width - 5, 1, tostring(score_right), "#ff87ff")
+  aeth.draw.screen_text(4, 2, "W/S или ↑/↓ — левая ракетка · Esc — выход", "#8899aa")
+end

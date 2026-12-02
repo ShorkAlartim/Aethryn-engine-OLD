@@ -1,0 +1,230 @@
+-- AETHRYN: ГУЛЯНКА — 3D-игра в духе Doom.
+--
+-- Управление (можно нажимать несколько клавиш сразу):
+--   W A S D   — движение (W/S — вперёд/назад, A/D — в сторону)
+--   ← →       — поворот (Q / E — тоже)
+--   ↑ ↓       — наклон взгляда вверх / вниз
+--   Пробел    — огонь
+--   1 / 2     — пистолет / дробовик
+--   R         — перезарядка
+--   Shift     — бег
+--   Esc       — выход
+--
+-- Цель: найти выход и уничтожить всех врагов. Двери с ключами открываются
+-- автоматически, когда игрок подходит вплотную.
+
+local map = require("game.map")
+local art = require("game.art")
+local actors = require("game.actors")
+local player = require("game.player")
+local hud = require("game.hud")
+
+local PLAY = "play"
+local DEAD = "dead"
+local WIN = "win"
+
+local state = PLAY
+local elapsed = 0
+local faces = {}
+local walls = {}
+local door_walls = {}
+
+-- Границы пола/потолка: карта целиком.
+local limits = {
+  min_x = 0,
+  max_x = map.WIDTH * map.CELL,
+  min_z = 0,
+  max_z = map.HEIGHT * map.CELL,
+}
+
+--- Отрезок стены по стороне клетки.
+local function face_segment(col, row, side)
+  local x0 = (col - 1) * map.CELL
+  local z0 = (row - 1) * map.CELL
+  local x1 = x0 + map.CELL
+  local z1 = z0 + map.CELL
+  if side == "w" then return x0, z0, x0, z1 end
+  if side == "e" then return x1, z0, x1, z1 end
+  if side == "n" then return x0, z0, x1, z0 end
+  return x0, z1, x1, z1
+end
+
+--- Текстура стены: внизу — «hell», кое-где — металл.
+local function wall_texture(col, row)
+  if row >= 16 then return art.wall_hell end
+  if col % 7 == 0 then return art.wall_metal end
+  return art.wall_stone
+end
+
+--- Цвет материала стены. Используется, когда вдали текстура уступает
+-- место ровной бледной заливке: камень — серо-синий, металл — стальной,
+-- ад — тёмно-красный.
+local function wall_color(col, row)
+  if row >= 16 then return "#5a2428" end
+  if col % 7 == 0 then return "#3d4c58" end
+  return "#4a4a5e"
+end
+
+--- Список стен для отрисовки. Собирается один раз (при старте уровня),
+-- а потом каждый кадр отдаётся движку одним вызовом `aeth.draw.walls3d`.
+local function build_walls()
+  walls = {}
+  door_walls = {}
+  for _, face in ipairs(faces) do
+    local ax, az, bx, bz = face_segment(face.col, face.row, face.side)
+    local door = map.door_at(face.col, face.row)
+    local entry = {
+      x1 = ax,
+      z1 = az,
+      x2 = bx,
+      z2 = bz,
+      floor = 0,
+      ceiling = map.WALL_HEIGHT,
+      texture = door and art.door or wall_texture(face.col, face.row),
+      color = door and "#5a5a72" or wall_color(face.col, face.row),
+      texture_scale = map.CELL,
+    }
+    table.insert(walls, entry)
+    if door then
+      entry.door = door
+      table.insert(door_walls, entry)
+    end
+  end
+end
+
+--- Отрисовка мира: пол, потолок, стены, двери.
+local function draw_world()
+  aeth.draw.floor3d(0, { texture = art.floor, tile = 2, limit = limits })
+  aeth.draw.ceiling3d(map.WALL_HEIGHT, { texture = art.ceiling, tile = 2, limit = limits })
+
+  -- двери поднимаются вверх: пол грани растёт от 0 к высоте стены
+  for _, entry in ipairs(door_walls) do
+    entry.floor = map.WALL_HEIGHT * entry.door.progress
+  end
+
+  -- вдали текстура уступает место бледной заливке (█ → ░)
+  aeth.draw.walls3d(walls, { density_range = 26, density_fade = 0.5 })
+end
+
+--- Красная полоса при полученном уроне.
+local function draw_hurt()
+  local s = player.state
+  if s.hurt_flash <= 0 then return end
+  local width = aeth.window.width
+  aeth.draw.screen_text(0, 0, string.rep("▒", width), "#ff5f5f")
+end
+
+--- Экран смерти.
+local function draw_dead()
+  local width = aeth.window.width
+  local height = aeth.window.height
+  aeth.draw.clear("#15151d")
+  aeth.draw.screen_text(math.floor(width / 2) - 7, math.floor(height / 2) - 2, "ВЫ ПОГИБЛИ", "#ff5f5f")
+  aeth.draw.screen_text(math.floor(width / 2) - 15, math.floor(height / 2), "Enter — заново · Esc — выход", "#8899aa")
+  aeth.draw.screen_text(math.floor(width / 2) - 10, math.floor(height / 2) + 2, "Убито врагов: " .. actors.kills, "#6c7597")
+end
+
+--- Экран победы.
+local function draw_win()
+  local width = aeth.window.width
+  local height = aeth.window.height
+  aeth.draw.clear("#101418")
+  aeth.draw.screen_text(math.floor(width / 2) - 8, math.floor(height / 2) - 3, "УРОВЕНЬ ПРОЙДЕН", "#5fff87")
+  aeth.draw.screen_text(math.floor(width / 2) - 12, math.floor(height / 2) - 1, "Время: " .. math.floor(elapsed) .. " с", "#8899aa")
+  aeth.draw.screen_text(math.floor(width / 2) - 12, math.floor(height / 2), "Убито врагов: " .. actors.kills, "#8899aa")
+  aeth.draw.screen_text(math.floor(width / 2) - 12, math.floor(height / 2) + 1, "Здоровье: " .. player.state.health, "#8899aa")
+  aeth.draw.screen_text(math.floor(width / 2) - 15, math.floor(height / 2) + 3, "Enter — заново · Esc — выход", "#6c7597")
+end
+
+--- Новая попытка.
+local function restart()
+  aeth.scene.clear()
+  map.setup()
+  actors.spawn_all()
+  player.reset()
+  faces = map.wall_faces()
+  build_walls()
+  hud.build_minimap()
+  elapsed = 0
+  state = PLAY
+end
+
+function init()
+  map.setup()
+  actors.spawn_all()
+  player.reset()
+  faces = map.wall_faces()
+  build_walls()
+  hud.build_minimap()
+
+  aeth.camera.set(aeth.camera.create{
+    mode = "3d",
+    px = player.state.x,
+    py = player.state.eye,
+    pz = player.state.z,
+    yaw = player.state.yaw,
+    pitch = 0,
+    fov = 75,
+  })
+  aeth.log.info("ГУЛЯНКА: WASD — движение, ←/→ или Q/E — обзор, пробел — огонь")
+end
+
+function update(dt)
+  elapsed = elapsed + dt
+
+  if state == PLAY then
+    map.update_doors(dt)
+    player.update(dt)
+    actors.update(dt, player.state)
+
+    if aeth.input.down("fire") then
+      player.try_fire()
+    end
+
+    local alive = actors.alive_count()
+    if player.state.health <= 0 then
+      state = DEAD
+      aeth.audio.tone(60, 500)
+    elseif alive == 0 and actors.at_exit(player.state) then
+      state = WIN
+      aeth.audio.tone(880, 400)
+    end
+  else
+    if aeth.input.pressed("enter") then
+      restart()
+    end
+  end
+
+  -- камера следует за игроком
+  local s = player.state
+  aeth.camera.position(s.x, s.eye, s.z)
+  aeth.camera.rotate(s.yaw, s.pitch)
+end
+
+function draw()
+  if state == DEAD then
+    draw_dead()
+    return
+  end
+  if state == WIN then
+    draw_win()
+    return
+  end
+
+  draw_world()
+  actors.draw()
+  hud.draw(player.state, actors)
+  draw_hurt()
+end
+
+-- Отладочный доступ к состоянию игры: используется автотестами движка
+-- и удобен при отладке в REPL.
+debug_state = {
+  player = function() return player.state end,
+  enemies = function() return actors.enemies end,
+  items = function() return actors.items end,
+  alive = function() return actors.alive_count() end,
+  status = function() return state end,
+  walls = function() return walls end,
+  faces = function() return faces end,
+}

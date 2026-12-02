@@ -1,0 +1,270 @@
+-- AETHRYN: карта уровня.
+--
+-- Карта — сетка символов. Каждая клетка — 2×2 мировых единицы.
+-- Символы:
+--   '#' — стена            '.' — пол              '@' — старт игрока
+--   'i' — имп              'm' — демон            'g' — солдат
+--   'h' — аптечка          'A' — броня            'p' — патроны дробовика
+--   'c' — патроны пистолета 'W' — дробовик        'x' — выход
+--   '1' — синий ключ       '2' — красный ключ     '3' — жёлтый ключ
+--   'D' — дверь            'B' — синяя дверь      'R' — красная дверь
+--   'Y' — жёлтая дверь
+--
+-- Модуль отвечает за геометрию: столкновения, рейкаст по стенам, двери.
+
+local M = {}
+
+M.CELL = 2             -- размер клетки в мировых единицах
+M.WALL_HEIGHT = 3      -- высота стен
+M.FLOOR = 0
+M.CEILING = 3
+
+-- План уровня:
+--   • слева — стартовая комната с синим ключом;
+--   • в центре — коридоры и комнаты с красным ключом и дробовиком;
+--   • справа — комната с жёлтым ключом;
+--   • внизу справа — хранилище с выходом за жёлтой дверью.
+-- Двери действительно запирают путь: ключ можно найти только раньше двери.
+M.MAP = {
+  "####################################",
+  "#.......#........#........#........#",
+  "#..i....#...i....#...m....#........#",
+  "#...1...#..c.....#........#...h..3.#",
+  "#.......#........#........#........#",
+  "#...h...#...g....#..A.....#........#",
+  "#.......#........#........#...i....#",
+  "#.......B..h.....#........#........#",
+  "#..@....#........#........#........#",
+  "#.......#........#....g...#.....p..#",
+  "#....####........#........#...m....#",
+  "#....####........#........#........#",
+  "#.......#..i..............#........#",
+  "#.......#....m............#....g...#",
+  "#.......#.................#........#",
+  "#.......#.............p...R..c.....#",
+  "#...i...#..i.........m....#........#",
+  "#.......#...........2.....#........#",
+  "#.......#.................####Y#####",
+  "#...A...#.....W...........##......##",
+  "#..c....#.................##..x...##",
+  "####################################",
+}
+
+M.WIDTH = #M.MAP[1]
+M.HEIGHT = #M.MAP
+
+-- Ключ, который нужен для двери: B → синий, R → красный, Y → жёлтый.
+M.DOOR_KEYS = { B = "blue", R = "red", Y = "yellow" }
+M.KEY_NAMES = { blue = "синий", red = "красный", yellow = "жёлтый" }
+M.KEY_COLORS = { blue = "#5fd7ff", red = "#ff5f5f", yellow = "#ffd75f" }
+
+-- doors[row][col] = { kind, opening, progress }
+M.doors = {}
+-- Список всех дверей — чтобы не перебирать всю карту каждый кадр.
+M.door_list = {}
+-- Символы карты, разложенные по клеткам: M.chars[row][col].
+M.chars = {}
+
+-- Раскладываем карту по клеткам один раз (быстрый доступ без string.sub).
+for row = 1, M.HEIGHT do
+  M.chars[row] = {}
+  local line = M.MAP[row]
+  for col = 1, M.WIDTH do
+    M.chars[row][col] = string.sub(line, col, col)
+  end
+end
+
+--- Разбор карты: находим двери.
+function M.setup()
+  M.doors = {}
+  M.door_list = {}
+  for row = 1, M.HEIGHT do
+    M.doors[row] = {}
+    for col = 1, M.WIDTH do
+      local ch = M.cell_char(col, row)
+      if ch == "D" or ch == "B" or ch == "R" or ch == "Y" then
+        local door = { kind = ch, opening = false, progress = 0, col = col, row = row }
+        M.doors[row][col] = door
+        table.insert(M.door_list, door)
+      end
+    end
+  end
+end
+
+--- Символ клетки (за пределами карты — стена).
+function M.cell_char(col, row)
+  if row < 1 or row > M.HEIGHT then return "#" end
+  local line = M.chars[row]
+  if not line or col < 1 or col > M.WIDTH then return "#" end
+  return line[col] or "#"
+end
+
+--- Является ли клетка капитальной стеной.
+function M.is_wall(col, row)
+  return M.cell_char(col, row) == "#"
+end
+
+--- Дверь в клетке (или nil).
+function M.door_at(col, row)
+  local row_doors = M.doors[row]
+  if not row_doors then return nil end
+  return row_doors[col]
+end
+
+--- Препятствует ли клетка проходу (стена или ещё не поднятая дверь).
+function M.is_blocked(col, row)
+  if M.is_wall(col, row) then return true end
+  local door = M.door_at(col, row)
+  if door and door.progress < 0.85 then return true end
+  return false
+end
+
+--- Центр клетки в мировых координатах.
+function M.cell_center(col, row)
+  return (col - 0.5) * M.CELL, (row - 0.5) * M.CELL
+end
+
+--- Мировые координаты → клетка.
+function M.world_to_cell(x, z)
+  return math.floor(x / M.CELL) + 1, math.floor(z / M.CELL) + 1
+end
+
+--- Пересекает ли круг радиуса radius точку (x, z) со стенами и дверями.
+function M.blocked_circle(x, z, radius)
+  local min_col = math.floor((x - radius) / M.CELL) + 1
+  local max_col = math.floor((x + radius) / M.CELL) + 1
+  local min_row = math.floor((z - radius) / M.CELL) + 1
+  local max_row = math.floor((z + radius) / M.CELL) + 1
+  for row = min_row, max_row do
+    for col = min_col, max_col do
+      if M.is_blocked(col, row) then
+        -- точная проверка: расстояние от центра круга до ближайшей точки клетки
+        local near_x = math.max((col - 1) * M.CELL, math.min(x, col * M.CELL))
+        local near_z = math.max((row - 1) * M.CELL, math.min(z, row * M.CELL))
+        local dx = x - near_x
+        local dz = z - near_z
+        if dx * dx + dz * dz < radius * radius then return true end
+      end
+    end
+  end
+  return false
+end
+
+--- Перемещение с проскальзыванием вдоль стен.
+function M.move_actor(actor, dx, dz, radius)
+  local new_x = actor.x + dx
+  local new_z = actor.z + dz
+  if not M.blocked_circle(new_x, new_z, radius) then
+    actor.x = new_x
+    actor.z = new_z
+    return true
+  end
+  local moved = false
+  if not M.blocked_circle(new_x, actor.z, radius) then
+    actor.x = new_x
+    moved = true
+  end
+  if not M.blocked_circle(actor.x, new_z, radius) then
+    actor.z = new_z
+    moved = true
+  end
+  return moved
+end
+
+--- Рейкаст по стенам (DDA по клеткам). Возвращает расстояние до стены.
+function M.raycast(ox, oz, dx, dz, max_dist)
+  if math.abs(dx) < 1e-9 and math.abs(dz) < 1e-9 then return 0 end
+  local col = math.floor(ox / M.CELL) + 1
+  local row = math.floor(oz / M.CELL) + 1
+  if M.is_blocked(col, row) then return 0 end
+
+  local step_x = dx >= 0 and 1 or -1
+  local step_z = dz >= 0 and 1 or -1
+  local t_max_x = math.huge
+  local t_max_z = math.huge
+  local t_delta_x = math.huge
+  local t_delta_z = math.huge
+
+  if dx > 0 then
+    t_max_x = (col * M.CELL - ox) / dx
+    t_delta_x = M.CELL / dx
+  elseif dx < 0 then
+    t_max_x = ((col - 1) * M.CELL - ox) / dx
+    t_delta_x = -M.CELL / dx
+  end
+
+  if dz > 0 then
+    t_max_z = (row * M.CELL - oz) / dz
+    t_delta_z = M.CELL / dz
+  elseif dz < 0 then
+    t_max_z = ((row - 1) * M.CELL - oz) / dz
+    t_delta_z = -M.CELL / dz
+  end
+
+  local t = 0
+  for _ = 1, 256 do
+    if t_max_x < t_max_z then
+      t = t_max_x
+      col = col + step_x
+      t_max_x = t_max_x + t_delta_x
+    else
+      t = t_max_z
+      row = row + step_z
+      t_max_z = t_max_z + t_delta_z
+    end
+    if t > max_dist then return max_dist end
+    if M.is_blocked(col, row) then return t end
+  end
+  return max_dist
+end
+
+--- Видна ли точка (x2, z2) из (x1, z1).
+function M.line_of_sight(x1, z1, x2, z2)
+  local dx = x2 - x1
+  local dz = z2 - z1
+  local dist = math.sqrt(dx * dx + dz * dz)
+  if dist < 1e-6 then return true end
+  local hit = M.raycast(x1, z1, dx / dist, dz / dist, dist)
+  return hit >= dist - 0.05
+end
+
+--- Попытка открыть дверь. Возвращает true, если дверь открывается.
+function M.try_open(col, row, keys)
+  local door = M.door_at(col, row)
+  if not door or door.progress >= 0.85 then return false end
+  local needed = M.DOOR_KEYS[door.kind]
+  if needed and not keys[needed] then
+    return false, "Нужен " .. M.KEY_NAMES[needed] .. " ключ"
+  end
+  door.opening = true
+  return true, "Дверь открыта"
+end
+
+--- Анимация дверей (перебираем только список дверей, а не всю карту).
+function M.update_doors(dt)
+  for _, door in ipairs(M.door_list) do
+    if door.opening and door.progress < 1 then
+      door.progress = math.min(1, door.progress + dt * 1.4)
+    end
+  end
+end
+
+--- Список открытых граней стен: для каждой стены — стороны, где видно открытое пространство.
+-- Возвращает массив { col, row, side }.
+function M.wall_faces()
+  local faces = {}
+  for row = 1, M.HEIGHT do
+    for col = 1, M.WIDTH do
+      local ch = M.cell_char(col, row)
+      if ch == "#" or ch == "D" or ch == "B" or ch == "R" or ch == "Y" then
+        if not M.is_wall(col - 1, row) then table.insert(faces, { col = col, row = row, side = "w" }) end
+        if not M.is_wall(col + 1, row) then table.insert(faces, { col = col, row = row, side = "e" }) end
+        if not M.is_wall(col, row - 1) then table.insert(faces, { col = col, row = row, side = "n" }) end
+        if not M.is_wall(col, row + 1) then table.insert(faces, { col = col, row = row, side = "s" }) end
+      end
+    end
+  end
+  return faces
+end
+
+return M

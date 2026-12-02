@@ -1,0 +1,379 @@
+-- AETHRYN: враги, предметы и снаряды.
+--
+-- Враги преследуют игрока по прямой, обходят стены скольжением,
+-- бьют вблизи, а солдаты стреляют снарядами.
+
+local map = require("game.map")
+local art = require("game.art")
+
+local M = {}
+
+M.enemies = {}
+M.items = {}
+M.projectiles = {}
+M.kills = 0
+
+-- Характеристики типов врагов.
+M.TYPES = {
+  i = {
+    name = "имп", hp = 30, speed = 2.5, damage = 9, attack = 1.0,
+    height = 1.9, radius = 0.45, sprite = "imp", ranged = false,
+  },
+  m = {
+    name = "демон", hp = 90, speed = 1.8, damage = 22, attack = 1.3,
+    height = 2.3, radius = 0.6, sprite = "demon", ranged = false,
+  },
+  g = {
+    name = "солдат", hp = 55, speed = 2.1, damage = 14, attack = 1.7,
+    height = 2.0, radius = 0.45, sprite = "soldier", ranged = true,
+  },
+}
+
+local DOOR_CHARS = { D = true, B = true, R = true, Y = true }
+
+--- Создание врага.
+function M.make_enemy(kind, x, z)
+  local type = M.TYPES[kind]
+  local enemy = {
+    kind = kind,
+    name = type.name,
+    x = x,
+    z = z,
+    hp = type.hp,
+    max_hp = type.hp,
+    speed = type.speed,
+    damage = type.damage,
+    attack = type.attack,
+    height = type.height,
+    radius = type.radius,
+    ranged = type.ranged,
+    sprite = art[type.sprite],
+    state = "idle",
+    timer = 0,
+    pain = 0,
+    death = 0,
+    sees = false,
+    vision_timer = 0,
+    angle = aeth.random.range(0, math.pi * 2),
+    wander = aeth.random.range(0, 2),
+    strafe = aeth.random.range(-0.6, 0.6),
+  }
+  -- сущность сцены: по ней работает рейкаст выстрелов
+  -- (AABB двигается вместе с врагом и центрируется на нём)
+  enemy.entity = aeth.entity.create{
+    name = "enemy_" .. kind,
+    x = x - type.radius,
+    y = 0,
+    z = z - type.radius,
+    width = type.radius * 2,
+    height = type.height,
+    depth = type.radius * 2,
+    tags = { "enemy", kind },
+    components = { hp = type.hp, kind = kind, state = "idle" },
+  }
+  return enemy
+end
+
+--- Враг по сущности сцены.
+function M.enemy_by_entity(entity)
+  if not entity then return nil end
+  for _, enemy in ipairs(M.enemies) do
+    if enemy.entity == entity then return enemy end
+  end
+  return nil
+end
+
+--- Создание предмета.
+function M.make_item(kind, x, z)
+  local item = { kind = kind, x = x, z = z, height = 0.55, sprite = nil }
+  if kind == "health" then
+    item.value = 25
+    item.sprite = art.medkit
+  elseif kind == "armor" then
+    item.value = 50
+    item.sprite = art.armor
+    item.height = 0.7
+  elseif kind == "shells" then
+    item.value = 8
+    item.sprite = art.shells
+  elseif kind == "clip" then
+    item.value = 20
+    item.sprite = art.clip
+  elseif kind == "shotgun" then
+    item.sprite = art.shotgun_item
+    item.height = 0.6
+  elseif kind == "key" then
+    item.key = kind
+    item.sprite = art.make_key("#ffd166")
+    item.height = 0.5
+  elseif kind == "exit" then
+    item.sprite = art.exit
+    item.height = 0.2
+  else
+    return nil
+  end
+  return item
+end
+
+--- Расстановка врагов и предметов по карте.
+function M.spawn_all()
+  M.enemies = {}
+  M.items = {}
+  M.projectiles = {}
+  M.kills = 0
+  for row = 1, map.HEIGHT do
+    for col = 1, map.WIDTH do
+      local ch = map.cell_char(col, row)
+      local x, z = map.cell_center(col, row)
+      local item = nil
+      if ch == "i" or ch == "m" or ch == "g" then
+        table.insert(M.enemies, M.make_enemy(ch, x, z))
+      elseif ch == "1" then
+        item = M.make_item("key", x, z)
+        item.key = "blue"
+        item.sprite = art.make_key("#5fd7ff")
+      elseif ch == "2" then
+        item = M.make_item("key", x, z)
+        item.key = "red"
+        item.sprite = art.make_key("#ff5f5f")
+      elseif ch == "3" then
+        item = M.make_item("key", x, z)
+        item.key = "yellow"
+        item.sprite = art.make_key("#ffd166")
+      elseif ch == "h" then
+        item = M.make_item("health", x, z)
+      elseif ch == "A" then
+        item = M.make_item("armor", x, z)
+      elseif ch == "p" then
+        item = M.make_item("shells", x, z)
+      elseif ch == "c" then
+        item = M.make_item("clip", x, z)
+      elseif ch == "W" then
+        item = M.make_item("shotgun", x, z)
+      elseif ch == "x" then
+        item = M.make_item("exit", x, z)
+      end
+      if item then
+        -- клетка известна заранее — миникарте не нужно пересчитывать координаты
+        item.col = col
+        item.row = row
+        table.insert(M.items, item)
+      end
+    end
+  end
+end
+
+--- Нанесение урона врагу. Возвращает true, если враг убит.
+function M.damage_enemy(enemy, amount)
+  if enemy.state == "dead" then return false end
+  enemy.hp = enemy.hp - amount
+  enemy.pain = 0.2
+  enemy.state = "chase"
+  if enemy.entity then
+    enemy.entity.components.hp = enemy.hp
+    enemy.entity.components.state = enemy.state
+  end
+  if enemy.hp <= 0 then
+    enemy.hp = 0
+    enemy.state = "dead"
+    enemy.death = 0.7
+    M.kills = M.kills + 1
+    if enemy.entity then
+      enemy.entity.components.hp = 0
+      enemy.entity.components.state = "dead"
+    end
+    return true
+  end
+  return false
+end
+
+--- Сколько врагов ещё живо.
+function M.alive_count()
+  local count = 0
+  for _, enemy in ipairs(M.enemies) do
+    if enemy.state ~= "dead" then count = count + 1 end
+  end
+  return count
+end
+
+--- Ближайший живой враг (для HUD).
+function M.nearest_enemy(player)
+  local best = nil
+  local best_dist = math.huge
+  for _, enemy in ipairs(M.enemies) do
+    if enemy.state ~= "dead" then
+      local dx = enemy.x - player.x
+      local dz = enemy.z - player.z
+      local dist = math.sqrt(dx * dx + dz * dz)
+      if dist < best_dist then
+        best_dist = dist
+        best = enemy
+      end
+    end
+  end
+  return best, best_dist
+end
+
+--- Выстрел врага.
+function M.fire_projectile(enemy, player)
+  local dx = player.x - enemy.x
+  local dz = player.z - enemy.z
+  local dist = math.sqrt(dx * dx + dz * dz)
+  if dist < 0.001 then return end
+  table.insert(M.projectiles, {
+    x = enemy.x,
+    z = enemy.z,
+    y = 1.25,
+    dx = dx / dist,
+    dz = dz / dist,
+    speed = 9,
+    damage = enemy.damage,
+    life = 3,
+    sprite = art.bullet,
+  })
+end
+
+--- Поведение одного врага.
+local function update_enemy(dt, enemy, player)
+  local dx = player.x - enemy.x
+  local dz = player.z - enemy.z
+  local dist = math.sqrt(dx * dx + dz * dz)
+
+  -- проверка видимости — не каждый кадр (рейкаст дорогой)
+  enemy.vision_timer = enemy.vision_timer - dt
+  if enemy.vision_timer <= 0 then
+    enemy.vision_timer = 0.12
+    enemy.sees = dist < 20 and map.line_of_sight(enemy.x, enemy.z, player.x, player.z)
+  end
+  local sees = enemy.sees
+  if sees then enemy.state = "chase" end
+
+  enemy.pain = math.max(0, enemy.pain - dt)
+
+  if enemy.state == "chase" then
+    if dist > 0.001 then
+      -- идём к игроку с небольшим боковым смещением, чтобы не слипаться
+      local angle = enemy.strafe
+      local mx = (dx * math.cos(angle) - dz * math.sin(angle)) / dist * enemy.speed * dt
+      local mz = (dx * math.sin(angle) + dz * math.cos(angle)) / dist * enemy.speed * dt
+      if not map.move_actor(enemy, mx, mz, enemy.radius) then
+        enemy.strafe = -enemy.strafe
+      end
+    end
+    enemy.timer = enemy.timer - dt
+    if enemy.ranged then
+      if sees and dist < 16 and enemy.timer <= 0 then
+        enemy.timer = enemy.attack
+        M.fire_projectile(enemy, player)
+        aeth.audio.tone(90, 40)
+      end
+    else
+      if dist < 1.6 and enemy.timer <= 0 then
+        enemy.timer = enemy.attack
+        player.hurt(enemy.damage)
+        aeth.audio.tone(110, 80)
+      end
+    end
+  else
+    -- брожение, пока игрока не видно
+    enemy.wander = enemy.wander - dt
+    if enemy.wander <= 0 then
+      enemy.wander = 1 + aeth.random.range(0, 2)
+      enemy.angle = aeth.random.range(0, math.pi * 2)
+    end
+    local mx = math.cos(enemy.angle) * enemy.speed * 0.45 * dt
+    local mz = math.sin(enemy.angle) * enemy.speed * 0.45 * dt
+    if not map.move_actor(enemy, mx, mz, enemy.radius) then
+      enemy.angle = enemy.angle + 1.2
+    end
+  end
+end
+
+--- Движение снарядов и попадания.
+local function update_projectiles(dt, player)
+  for index = #M.projectiles, 1, -1 do
+    local shot = M.projectiles[index]
+    local step = shot.speed * dt
+    local new_x = shot.x + shot.dx * step
+    local new_z = shot.z + shot.dz * step
+    shot.life = shot.life - dt
+
+    local dx = player.x - new_x
+    local dz = player.z - new_z
+    if dx * dx + dz * dz < 0.45 then
+      player.hurt(shot.damage)
+      table.remove(M.projectiles, index)
+    elseif map.blocked_circle(new_x, new_z, 0.08) or shot.life <= 0 then
+      table.remove(M.projectiles, index)
+    else
+      shot.x = new_x
+      shot.z = new_z
+    end
+  end
+end
+
+--- Подбор предметов.
+local function update_items(player)
+  for index = #M.items, 1, -1 do
+    local item = M.items[index]
+    if item.kind ~= "exit" then
+      local dx = player.x - item.x
+      local dz = player.z - item.z
+      if dx * dx + dz * dz < 0.8 then
+        if player.pickup(item) then
+          table.remove(M.items, index)
+        end
+      end
+    end
+  end
+end
+
+--- Обновление мира.
+function M.update(dt, player)
+  for _, enemy in ipairs(M.enemies) do
+    if enemy.state == "dead" then
+      enemy.death = enemy.death - dt
+    else
+      update_enemy(dt, enemy, player)
+    end
+    if enemy.entity then
+      aeth.entity.set_position(enemy.entity, enemy.x - enemy.radius, 0, enemy.z - enemy.radius)
+    end
+  end
+  update_projectiles(dt, player)
+  update_items(player)
+end
+
+--- Отрисовка биллбордов.
+function M.draw()
+  for _, item in ipairs(M.items) do
+    aeth.draw.billboard3d(item.sprite, item.x, 0, item.z, { height = item.height })
+  end
+  for _, enemy in ipairs(M.enemies) do
+    if enemy.state == "dead" then
+      if enemy.death > 0 then
+        local height = enemy.height * (enemy.death / 0.7)
+        aeth.draw.billboard3d(enemy.sprite, enemy.x, 0, enemy.z, { height = height })
+      end
+    else
+      aeth.draw.billboard3d(enemy.sprite, enemy.x, 0, enemy.z, { height = enemy.height })
+    end
+  end
+  for _, shot in ipairs(M.projectiles) do
+    aeth.draw.billboard3d(shot.sprite, shot.x, shot.y - 0.15, shot.z, { height = 0.3 })
+  end
+end
+
+--- Находится ли игрок рядом с выходом.
+function M.at_exit(player)
+  for _, item in ipairs(M.items) do
+    if item.kind == "exit" then
+      local dx = player.x - item.x
+      local dz = player.z - item.z
+      return dx * dx + dz * dz < 1.6
+    end
+  end
+  return false
+end
+
+return M

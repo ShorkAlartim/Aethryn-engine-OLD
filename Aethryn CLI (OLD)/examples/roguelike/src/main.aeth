@@ -1,0 +1,224 @@
+-- AETHRYN: мини-рогалик
+-- Карта из символов, случайные комнаты, монстры, здоровье и очки.
+-- Управление: WASD/стрелки — движение, Esc — выход.
+
+local MAP_WIDTH = 40
+local MAP_HEIGHT = 20
+
+local PLAYER_SPEED = 5         -- клеток в секунду
+local MONSTER_SPEED = 2.5
+local HIT_COOLDOWN = 1.0       -- секунд неуязвимости после урона
+local START_X = 2
+local START_Y = 2
+
+local tiles = {}
+local player
+local monsters = {}
+local items = {}
+local message = "Найди выход!"
+local health = 10
+local score = 0
+local level = 1
+local hurt_timer = 0
+
+local TILE_WALL = "#"
+local TILE_FLOOR = "."
+local TILE_EXIT = "E"
+
+local function inside(x, y)
+  return x >= 1 and y >= 1 and x <= MAP_WIDTH and y <= MAP_HEIGHT
+end
+
+local function is_free(x, y)
+  if not inside(x, y) then return false end
+  if x == START_X and y == START_Y then return false end
+  return tiles[y][x] == TILE_FLOOR
+end
+
+-- Убирает с карты все прошлые монстры и предметы, чтобы они не копились.
+local function clear_entities()
+  for _, monster in ipairs(monsters) do aeth.scene.destroy(monster) end
+  for _, item in ipairs(items) do aeth.scene.destroy(item) end
+  monsters = {}
+  items = {}
+end
+
+local function generate_level()
+  clear_entities()
+
+  for y = 1, MAP_HEIGHT do
+    tiles[y] = {}
+    for x = 1, MAP_WIDTH do
+      tiles[y][x] = (x == 1 or y == 1 or x == MAP_WIDTH or y == MAP_HEIGHT) and TILE_WALL or TILE_FLOOR
+    end
+  end
+
+  -- случайные комнаты
+  for i = 1, 14 do
+    local x = aeth.random.int(2, MAP_WIDTH - 4)
+    local y = aeth.random.int(2, MAP_HEIGHT - 4)
+    local width = aeth.random.int(2, 5)
+    local height = aeth.random.int(2, 4)
+    for dy = 0, height do
+      for dx = 0, width do
+        if inside(x + dx, y + dy) then
+          tiles[y + dy][x + dx] = TILE_FLOOR
+        end
+      end
+    end
+  end
+
+  -- выход
+  local exit_x, exit_y = MAP_WIDTH - 2, MAP_HEIGHT - 2
+  tiles[exit_y][exit_x] = TILE_EXIT
+
+  -- предметы и монстры (не на старте игрока и не на выходе)
+  for i = 1, 6 do
+    local x = aeth.random.int(2, MAP_WIDTH - 2)
+    local y = aeth.random.int(2, MAP_HEIGHT - 2)
+    if is_free(x, y) then
+      table.insert(monsters, aeth.entity.create{
+        name = "monster",
+        x = x,
+        y = y,
+        width = 1,
+        height = 1,
+        color = "#ef476f",
+        tags = { "monster" },
+      })
+    end
+  end
+  for i = 1, 4 do
+    local x = aeth.random.int(2, MAP_WIDTH - 2)
+    local y = aeth.random.int(2, MAP_HEIGHT - 2)
+    if is_free(x, y) then
+      table.insert(items, aeth.entity.create{
+        name = "potion",
+        x = x,
+        y = y,
+        width = 1,
+        height = 1,
+        color = "#5fff87",
+        tags = { "item" },
+      })
+    end
+  end
+end
+
+-- Клетка под точкой (координаты округляются до целых).
+local function tile_at(x, y)
+  local cx = math.floor(x + 0.5)
+  local cy = math.floor(y + 0.5)
+  if not inside(cx, cy) then return TILE_WALL end
+  return tiles[cy][cx]
+end
+
+local function is_wall(x, y)
+  return tile_at(x, y) == TILE_WALL
+end
+
+-- Плавное перемещение по клеткам: скорость в клетках в секунду.
+local function move_towards(entity, dx, dy, speed, dt)
+  local step_x = dx * speed * dt
+  local step_y = dy * speed * dt
+  if step_x ~= 0 and not is_wall(entity.x + step_x, entity.y) then
+    entity.x = entity.x + step_x
+  end
+  if step_y ~= 0 and not is_wall(entity.x, entity.y + step_y) then
+    entity.y = entity.y + step_y
+  end
+end
+
+function init()
+  generate_level()
+  player = aeth.entity.create{
+    name = "player",
+    x = START_X,
+    y = START_Y,
+    width = 1,
+    height = 1,
+    color = "#ffd166",
+    tags = { "player" },
+  }
+  aeth.camera.set(aeth.camera.create{ mode = "2d", x = 0, y = 0, zoom = 1 })
+  aeth.log.info("Рогалик: WASD — движение")
+end
+
+function update(dt)
+  if hurt_timer > 0 then hurt_timer = hurt_timer - dt end
+
+  -- игрок
+  local dx = aeth.input.axis("horizontal")
+  local dy = aeth.input.axis("vertical")
+  move_towards(player, dx, dy, PLAYER_SPEED, dt)
+
+  -- монстры бродят
+  for _, monster in ipairs(monsters) do
+    if monster.alive then
+      local step = aeth.random.int(0, 3)
+      local mx, my = 0, 0
+      if step == 0 then mx = 1 elseif step == 1 then mx = -1 elseif step == 2 then my = 1 else my = -1 end
+      move_towards(monster, mx, my, MONSTER_SPEED, dt)
+      if hurt_timer <= 0 and aeth.physics.overlap(player, monster) then
+        health = health - 1
+        hurt_timer = HIT_COOLDOWN
+        player.x = START_X
+        player.y = START_Y
+        aeth.audio.tone(140, 120)
+        if health <= 0 then
+          aeth.log.info("Вы погибли. Очков: " .. score)
+          aeth.system.quit()
+          return
+        end
+      end
+    end
+  end
+
+  -- зелья
+  for _, item in ipairs(items) do
+    if item.alive and aeth.physics.overlap(player, item) then
+      aeth.scene.destroy(item)
+      health = math.min(10, health + 2)
+      score = score + 5
+      aeth.audio.tone(660, 60)
+    end
+  end
+
+  -- выход
+  if tile_at(player.x, player.y) == TILE_EXIT then
+    level = level + 1
+    score = score + 10
+    generate_level()
+    player.x = START_X
+    player.y = START_Y
+    message = "Уровень " .. level
+    aeth.audio.tone(880, 100)
+  end
+end
+
+function draw()
+  local left = -MAP_WIDTH / 2
+  local top = -MAP_HEIGHT / 2 + 2
+  for y = 1, MAP_HEIGHT do
+    local row = ""
+    for x = 1, MAP_WIDTH do
+      row = row .. tiles[y][x]
+    end
+    aeth.draw.text(left, top + y - 1, row, "#6c7597")
+  end
+
+  for _, monster in ipairs(monsters) do
+    if monster.alive then
+      aeth.draw.text(left + monster.x - 1, top + monster.y - 1, "m", monster.color)
+    end
+  end
+  for _, item in ipairs(items) do
+    if item.alive then
+      aeth.draw.text(left + item.x - 1, top + item.y - 1, "+", item.color)
+    end
+  end
+  aeth.draw.text(left + player.x - 1, top + player.y - 1, "@", player.color)
+
+  aeth.draw.screen_text(2, 1, "Здоровье: " .. health .. "   Очки: " .. score .. "   Уровень: " .. level, "#ffd166")
+  aeth.draw.screen_text(2, 2, message .. " · WASD — движение · Esc — выход", "#8899aa")
+end

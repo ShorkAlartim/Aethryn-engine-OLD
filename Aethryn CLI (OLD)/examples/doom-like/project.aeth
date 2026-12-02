@@ -1,0 +1,8 @@
+-- Манифест проекта AETHRYN
+name = "doom-like"
+version = "1.0.0"
+entry = "src/main.aeth"
+title = "AETHRYN: ГУЛЯНКА"
+width = 120
+height = 34
+hud = false

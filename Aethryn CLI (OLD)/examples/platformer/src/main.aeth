@@ -1,0 +1,177 @@
+-- AETHRYN: мини-платформер
+-- Гравитация, прыжки, шипы и монеты на карте из символов.
+-- Управление: A/D — движение, пробел — прыжок, Esc — выход.
+
+local TILE = 2                 -- размер одного тайла в клетках
+local MAP = {
+  "....................",
+  "....................",
+  "..........##........",
+  ".........####.......",
+  "....o....#..#....o..",
+  "...###...#..#...###.",
+  "..#...#..#..#..#...#",
+  ".#..^..#######..^.#",
+  "####################",
+}
+
+local GRAVITY = 55
+local JUMP_SPEED = -26
+local MAX_FALL = 30
+local MOVE_SPEED = 12
+
+local player
+local coins = {}
+local spikes = {}
+local platforms = {}
+local camera_x = 0
+local lives = 3
+local collected = 0
+
+local function collect_map()
+  for row = 1, #MAP do
+    local line = MAP[row]
+    for column = 1, #line do
+      local char = line:sub(column, column)
+      local x = (column - 1) * TILE
+      local y = (row - 1) * TILE
+      if char == "#" then
+        table.insert(platforms, { x = x, y = y, width = TILE, height = TILE })
+      elseif char == "o" then
+        table.insert(coins, aeth.entity.create{
+          name = "coin",
+          x = x,
+          y = y,
+          width = 1,
+          height = 1,
+          color = "#ffd166",
+          tags = { "coin" },
+        })
+      elseif char == "^" then
+        table.insert(spikes, aeth.entity.create{
+          name = "spike",
+          x = x,
+          y = y,
+          width = 1,
+          height = 1,
+          color = "#ef476f",
+          tags = { "spike" },
+        })
+      end
+    end
+  end
+end
+
+-- Игрок стоит на платформе: «ноги» (низ прямоугольника) совпадают с её верхом.
+local function standing_on(platform)
+  local feet = player.y + player.height
+  local tolerance = 1.5
+  if feet < platform.y - tolerance or feet > platform.y + tolerance then return false end
+  return player.x < platform.x + platform.width and player.x + player.width > platform.x
+end
+
+-- Потеря жизни: игрок возвращается на старт.
+local function lose_life()
+  lives = lives - 1
+  aeth.audio.tone(140, 150)
+  player.x = 2
+  player.y = 0
+  player.vx = 0
+  player.vy = 0
+  player.on_ground = false
+  if lives <= 0 then
+    aeth.log.info("Игра окончена. Собрано монет: " .. collected)
+    aeth.system.quit()
+  end
+end
+
+function init()
+  collect_map()
+  player = aeth.entity.create{
+    name = "player",
+    x = 2,
+    y = 0,
+    width = 1,
+    height = 2,
+    color = "#5fff87",
+    tags = { "player" },
+  }
+  aeth.camera.set(aeth.camera.create{ mode = "2d", x = 0, y = 8, zoom = 1 })
+  aeth.log.info("Платформер: A/D — движение, пробел — прыжок")
+end
+
+function update(dt)
+  player.vx = aeth.input.axis("horizontal") * MOVE_SPEED
+
+  -- прыжок (только с земли)
+  if aeth.input.pressed("jump") and player.on_ground then
+    player.vy = JUMP_SPEED
+    player.on_ground = false
+    aeth.audio.tone(440, 40)
+  end
+
+  -- гравитация
+  player.vy = player.vy + GRAVITY * dt
+  if player.vy > MAX_FALL then player.vy = MAX_FALL end
+
+  -- приземление: проверяем все платформы под ногами игрока
+  player.on_ground = false
+  if player.vy >= 0 then
+    for _, platform in ipairs(platforms) do
+      if standing_on(platform) then
+        player.y = platform.y - player.height
+        player.vy = 0
+        player.on_ground = true
+      end
+    end
+  end
+
+  -- падение вниз карты — потеря жизни
+  if player.y > #MAP * TILE + 4 then
+    lose_life()
+    return
+  end
+
+  -- монеты
+  for _, coin in ipairs(coins) do
+    if coin.alive and aeth.physics.overlap(player, coin) then
+      aeth.scene.destroy(coin)
+      collected = collected + 1
+      aeth.audio.tone(880, 60)
+    end
+  end
+
+  -- шипы
+  for _, spike in ipairs(spikes) do
+    if spike.alive and aeth.physics.overlap(player, spike) then
+      lose_life()
+      return
+    end
+  end
+
+  -- камера следует за игроком
+  camera_x = player.x
+  aeth.camera.set(aeth.camera.create{ mode = "2d", x = camera_x, y = 8, zoom = 1 })
+end
+
+function draw()
+  -- платформы
+  for _, platform in ipairs(platforms) do
+    aeth.draw.rect(platform.x, platform.y, platform.width, platform.height, "#4a5578", "▓")
+  end
+  -- шипы
+  for _, spike in ipairs(spikes) do
+    aeth.draw.rect(spike.x, spike.y, spike.width, spike.height, spike.color, "▲")
+  end
+  -- монеты
+  for _, coin in ipairs(coins) do
+    if coin.alive then
+      aeth.draw.rect(coin.x, coin.y, coin.width, coin.height, coin.color, "●")
+    end
+  end
+  -- игрок
+  aeth.draw.rect(player.x, player.y, player.width, player.height, player.color, "☺")
+
+  aeth.draw.screen_text(2, 1, "Жизни: " .. lives .. "   Монеты: " .. collected, "#ffd166")
+  aeth.draw.screen_text(2, 2, "A/D — движение · пробел — прыжок · Esc — выход", "#8899aa")
+end

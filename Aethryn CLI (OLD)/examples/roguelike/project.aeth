@@ -1,0 +1,7 @@
+-- Манифест проекта AETHRYN
+name = "roguelike"
+version = "1.0.0"
+entry = "src/main.aeth"
+title = "Мини-рогалик"
+width = 120
+height = 32

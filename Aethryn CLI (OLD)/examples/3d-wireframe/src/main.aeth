@@ -1,0 +1,70 @@
+-- AETHRYN: 3D-каркас
+-- Вращающийся куб и пол в перспективной проекции.
+-- Управление: ←/→ — поворот камеры, ↑/↓ — наклон, Esc — выход.
+
+local RADIUS = 7             -- расстояние от камеры до центра куба
+local CAMERA_HEIGHT = 2.5    -- высота камеры над центром куба
+local FLOOR_Y = -2           -- высота пола
+local GRID = 4               -- половина размера сетки пола
+local GRID_STEP = 2
+
+local cube
+local spin = 0              -- вращение самого куба
+local orbit = 0             -- положение камеры вокруг куба
+local tilt = 0              -- пользовательский наклон камеры
+
+function init()
+  cube = aeth.mesh.cube(4)
+  aeth.camera.set(aeth.camera.create{
+    mode = "3d",
+    px = 0,
+    py = CAMERA_HEIGHT,
+    pz = -RADIUS,
+    yaw = 0,
+    pitch = 0,
+    fov = 70,
+  })
+  aeth.log.info("3D: ←/→ — поворот камеры, ↑/↓ — наклон")
+end
+
+function update(dt)
+  spin = spin + dt * 0.7
+  orbit = orbit + dt * 0.25
+
+  if aeth.input.pressed("left") then orbit = orbit - 0.25 end
+  if aeth.input.pressed("right") then orbit = orbit + 0.25 end
+  if aeth.input.pressed("up") then tilt = math.max(-0.7, tilt - 0.12) end
+  if aeth.input.pressed("down") then tilt = math.min(0.7, tilt + 0.12) end
+
+  -- Камера облетает куб. Позиция и поворот согласованы, поэтому куб
+  -- остаётся в центре экрана, а пользовательский наклон сдвигает его вниз/вверх.
+  local base_pitch = -math.atan(CAMERA_HEIGHT / RADIUS)
+  aeth.camera.position(
+    math.sin(orbit) * RADIUS,
+    CAMERA_HEIGHT,
+    -math.cos(orbit) * RADIUS
+  )
+  aeth.camera.rotate(orbit, base_pitch + tilt)
+end
+
+function draw()
+  -- пол: сетка линий в 3D (приглушённый символ, чтобы не спорить с кубом)
+  for i = -GRID, GRID do
+    aeth.draw.line3d(i * GRID_STEP, FLOOR_Y, -GRID * GRID_STEP,
+                     i * GRID_STEP, FLOOR_Y, GRID * GRID_STEP, "#2f3550", "·")
+    aeth.draw.line3d(-GRID * GRID_STEP, FLOOR_Y, i * GRID_STEP,
+                     GRID * GRID_STEP, FLOOR_Y, i * GRID_STEP, "#2f3550", "·")
+  end
+
+  -- куб
+  aeth.draw.mesh(cube, {
+    x = 0,
+    y = 0,
+    z = 0,
+    rotation = spin,
+    scale = 1,
+  })
+
+  aeth.draw.screen_text(2, 1, "AETHRYN 3D — каркасная проекция", "#ffd166")
+  aeth.draw.screen_text(2, 2, "←/→ — поворот камеры · ↑/↓ — наклон · Esc — выход", "#8899aa")
+end

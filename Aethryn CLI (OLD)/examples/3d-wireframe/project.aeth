@@ -1,0 +1,7 @@
+-- Манифест проекта AETHRYN
+name = "3d-wireframe"
+version = "1.0.0"
+entry = "src/main.aeth"
+title = "3D-каркас"
+width = 120
+height = 32

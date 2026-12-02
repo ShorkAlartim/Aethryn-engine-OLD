@@ -1,0 +1,7 @@
+-- Манифест проекта AETHRYN
+name = "pong"
+version = "1.0.0"
+entry = "src/main.aeth"
+title = "Pong"
+width = 120
+height = 32
